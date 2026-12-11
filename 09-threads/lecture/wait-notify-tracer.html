@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="bg">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>wait / notify — комуникация през обекта</title>
+<style>
+  :root{ --ink:#222; --blue:#3b6ea5; --amber:#d08700; --paper:#fff; --mut:#667;
+         --green:#2e7d6b; --red:#c2352b; --purple:#6b4e9e; }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Noto Sans",Roboto,system-ui,sans-serif;color:var(--ink);
+       background:var(--paper);display:flex;flex-direction:column;min-height:100vh}
+  header{padding:18px 28px 6px}
+  h1{font-size:25px;margin:0 0 4px}
+  main{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:22px;padding:14px 28px 8px;align-items:stretch}
+  @media(max-width:1000px){main{grid-template-columns:1fr}}
+  .panel{border:1px solid #e3e3e3;border-radius:12px;padding:18px 20px;background:#fff;display:flex;flex-direction:column}
+  .panel h2{font-size:15px;letter-spacing:.04em;text-transform:uppercase;color:var(--mut);margin:0 0 14px}
+
+  /* the shared object acc (monitor + state) */
+  .obj{border:2px solid var(--blue);border-radius:16px;padding:16px 18px;background:#f6f9fc;margin-bottom:14px;position:relative}
+  .obj .lbl{font-family:"JetBrains Mono",monospace;font-weight:700;font-size:14px;color:var(--blue);margin-bottom:8px}
+  .obj .row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .obj .state{font-family:"JetBrains Mono",monospace;font-size:14px;background:#fff;border:1px solid #d7e1ec;border-radius:8px;padding:6px 12px}
+  .obj .state b{color:var(--ink)}
+  .obj .key{font-size:30px}
+  .obj .lockinfo{font-size:13px;color:var(--mut)}
+  .obj .knock{position:absolute;top:14px;right:16px;font-size:26px;opacity:0;transition:opacity .25s}
+  .obj .knock.show{opacity:1}
+  .waitset{margin-top:10px;font-size:13px;color:var(--mut)}
+  .waitset .tag{display:inline-block;font-family:"JetBrains Mono",monospace;font-weight:700;background:#efe9f7;color:var(--purple);border-radius:16px;padding:2px 10px;margin:2px 4px 0 0}
+
+  /* threads */
+  .threads{display:flex;flex-direction:column;gap:10px}
+  .thread{border:2px solid #dfe4ea;border-radius:12px;padding:10px 13px;display:flex;align-items:center;gap:11px;transition:all .3s}
+  .thread .name{font-family:"JetBrains Mono",monospace;font-weight:700;font-size:14px;min-width:120px}
+  .thread .state{font-size:11.5px;font-weight:700;letter-spacing:.03em;padding:3px 9px;border-radius:20px;background:#eef1f4;color:#667}
+  .thread .holds{margin-left:auto;font-size:18px;min-width:22px;text-align:center}
+  .thread.running{border-color:var(--green);box-shadow:0 0 0 3px rgba(46,125,107,.14)}
+  .thread.running .state{background:#e2f1ec;color:var(--green)}
+  .thread.waiting{border-color:var(--purple);background:#faf8fd}
+  .thread.waiting .state{background:#efe9f7;color:var(--purple)}
+  .thread.blocked{border-color:var(--red);background:#fdf3f2}
+  .thread.blocked .state{background:#f7e0de;color:var(--red)}
+
+  code,pre{font-family:"JetBrains Mono",Consolas,monospace}
+  pre{background:#f6f8fa;border:1px solid #e3e3e3;border-radius:10px;padding:12px 14px;font-size:12.5px;
+      line-height:1.5;overflow:auto;margin:0}
+  pre .cur{background:#fff3cd;border-radius:3px;display:inline-block;padding:0 4px}
+  pre .cmt{color:#8a93a0}
+  .meth{font-size:11px;letter-spacing:.03em;text-transform:uppercase;color:var(--mut);margin:60px 0 5px}
+  .meth:first-child{margin-top:0}
+  .note{margin-top:14px;background:#eef3f7;border-left:5px solid var(--blue);border-radius:8px;
+        padding:11px 14px;font-size:14px}
+  .note.amber{background:#fff7e6;border-left-color:var(--amber)}
+  .note.green{background:#eaf5f1;border-left-color:var(--green)}
+  .note.purple{background:#faf8fd;border-left-color:var(--purple)}
+  footer{display:flex;gap:10px;align-items:center;justify-content:center;padding:10px 28px 22px;flex-wrap:wrap}
+  button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:11px 18px;cursor:pointer;
+         background:var(--blue);color:#fff;transition:transform .08s}
+  button:hover{transform:translateY(-1px)} button:active{transform:translateY(0)}
+  button.ghost{background:#eef1f4;color:var(--ink)}
+  button:disabled{opacity:.4;cursor:not-allowed;transform:none}
+  .step{color:var(--mut);font-size:14px;min-width:150px;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>🔑 Нишките общуват през общия обект, не една с друга</h1>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>Кодът — и двата блока са synchronized по СЪЩИЯ обект acc</h2>
+    <div class="meth">нишка P — внася пари:</div>
+    <pre id="codeP"></pre>
+    <div class="meth">нишки C1, C2 — теглят, ако има достатъчно:</div>
+    <pre id="codeC"></pre>
+    <div class="note" id="explain"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Какво се случва сега</h2>
+
+    <div class="obj">
+      <div class="knock" id="knock">🔔</div>
+      <div class="lbl">обектът acc  (монитор + състояние)</div>
+      <div class="row">
+        <div class="state">balance = <b id="bal">0</b> евро</div>
+        <div class="key" id="key">🔑</div>
+        <div class="lockinfo" id="lockinfo">ключалката е свободна</div>
+      </div>
+      <div class="waitset" id="waitset"></div>
+    </div>
+
+    <div class="threads" id="threads"></div>
+  </section>
+</main>
+
+<footer>
+  <button class="ghost" id="back">◀ Назад</button>
+  <div class="step" id="step"></div>
+  <button id="next">Напред ▶</button>
+  <button class="ghost" id="reset">⟲ Отначало</button>
+</footer>
+
+<script>
+// Canonical producer/consumer on the SAME monitor (acc), DIFFERENT methods.
+//   P:  synchronized deposit(amt)          { balance += amt; acc.notifyAll(); }
+//   C:  synchronized withdrawIfEnough(amt)  { while (balance < amt) acc.wait(); balance -= amt; }
+// Both synchronize on acc -> notifyAll() in P reaches C1/C2 waiting on acc.
+// Teaches: (1) communication is INDIRECT via acc (threads have no refs to each other);
+//          (2) wait() RELEASES the lock, notify() does NOT (released only on block exit);
+//          (3) woken thread RE-CHECKS the while condition (guarded wait) -> only one proceeds.
+//
+// state fields: owner (lock holder or null), balance, waiting[] (WAITING on acc),
+//               blocked[] (BLOCKED trying to re-acquire), done[] (TERMINATED), knock, note,
+//               lineP / lineC (highlighted code line in each method, -1 = none).
+
+const S = (o)=>Object.assign({owner:null,balance:0,waiting:[],blocked:[],done:[],knock:false,lineP:-1,lineC:-1},o);
+
+const STEPS = [
+  S({note:{c:'note', t:"<b>C1</b> и <b>C2</b> искат да изтеглят по 100 евро, но <b>balance = 0</b>. <b>P</b> ще внесе пари. Трите нишки <b>нямат референции</b> една към друга — единственото общо е обектът <code>acc</code>. И двата метода са <code>synchronized (acc)</code> → <b>един и същ монитор</b>."}}),
+
+  S({owner:'C1', lineC:0, note:{c:'note', t:"<b>C1</b> влиза в <code>synchronized (acc)</code> → взема ключалката на <code>acc</code>. Проверява условието в <code>while</code>: 0 &lt; 100 → няма достатъчно пари."}}),
+
+  S({owner:null, waiting:['C1'], lineC:2, note:{c:'note purple', t:"C1 вика <code>acc.wait()</code> → <b>пуска ключалката</b> (!) и преминава в <b>WAITING</b>. Пуска я нарочно — за да може <i>някой друг</i> да влезе и да промени състоянието; иначе никой не би могъл да я събуди."}}),
+
+  S({owner:'C2', waiting:['C1'], lineC:0, note:{c:'note', t:"Ключалката е свободна → <b>C2</b> влиза в <code>synchronized (acc)</code>, взема я, проверява <code>while</code>: пак 0 &lt; 100."}}),
+
+  S({owner:null, waiting:['C1','C2'], lineC:2, note:{c:'note purple', t:"C2 също вика <code>wait()</code> → пуска ключалката и преминава в <b>WAITING</b>. Сега <b>две</b> нишки изчакват известяване. Никоя не хаби CPU. Ключалката пак е свободна."}}),
+
+  S({owner:'P', waiting:['C1','C2'], balance:100, lineP:1, note:{c:'note', t:"<b>P</b> влиза в <code>synchronized (acc)</code> (ключалката е свободна), внася 100 евро → <b>balance = 100</b>. P <b>не вика</b> C1/C2 директно — няма как, няма референции към тях."}}),
+
+  S({owner:'P', waiting:['C1','C2'], balance:100, knock:true, lineP:2, note:{c:'note amber', t:"P вика <code>acc.notifyAll()</code> → известява чакащите по <code>acc</code>. Те се <b>събуждат</b>... но внимание: <code>notifyAll</code> <b>НЕ</b> освобождава ключалката! P още я държи. Събудените стават <b>BLOCKED</b> — чакат да вземат ключалката."}}),
+
+  S({owner:null, blocked:['C1','C2'], balance:100, lineP:3, note:{c:'note amber', t:"P излиза от <code>synchronized</code> → <b>чак сега</b> ключалката се освобождава. C1 и C2 се надпреварват за нея (<b>BLOCKED</b>). JVM избира една — да речем <b>C1</b>."}}),
+
+  S({owner:'C1', blocked:['C2'], balance:0, lineC:4, note:{c:'note green', t:"<b>C1</b> взема ключалката. Връща се в <code>while</code> и <b>пак проверява</b>: 100 ≥ 100 ✓. Тегли 100 евро → <b>balance = 0</b>. Затова условието е в <code>while</code>, а не <code>if</code> — проверяваш пак след събуждане."}}),
+
+  S({owner:null, blocked:['C2'], done:['C1'], balance:0, lineC:5, note:{c:'note', t:"C1 излиза от <code>synchronized (acc)</code>, пуска ключалката. <b>C2</b> я взема..."}}),
+
+  S({owner:'C2', done:['C1'], balance:0, lineC:0, note:{c:'note purple', t:"<b>C2</b> проверява <code>while</code>: 0 &lt; 100 — пак няма достатъчно пари! (C1 вече изтегли внесеното.) Ако условието беше с <code>if</code>, C2 щеше погрешно да продължи и да стигне до отрицателен баланс. С <code>while</code> → просто пак вика <code>wait()</code>. ✅"}}),
+
+  S({owner:null, waiting:['C2'], done:['C1'], balance:0, lineC:2, note:{c:'note green', t:"Край на симулацията. Поуки: (1) комуникацията мина <b>през обекта</b> <code>acc</code>, не директно от нишка към нишка; (2) <code>wait()</code> пуска ключалката, <code>notifyAll()</code> — не; (3) винаги проверявай условието в <code>while</code>, не с <code>if</code>."}}),
+];
+
+// Two methods, both using an EXPLICIT synchronized (acc) block -> same monitor = acc.
+// Highlighted line index is ABSOLUTE within each fragment (line 0 = the synchronized header).
+const CODE_P = [
+  'synchronized (acc) {',
+  '    acc.balance += amount;      // внасям',
+  '    acc.notifyAll();            // известявам чакащите',
+  '}  // ТУК ключалката се връща',
+];
+const CODE_C = [
+  'synchronized (acc) {',
+  '    while (acc.balance < аmount) {  // guarded wait',
+  '        acc.wait();                 // пускам ключалката, изчаквам',
+  '    }',
+  '    acc.balance -= amount;          // тегля (условието е изпълнено)',
+  '}',
+];
+
+let step=0;
+const codePEl=document.getElementById('codeP'), codeCEl=document.getElementById('codeC'),
+      explain=document.getElementById('explain'), threadsEl=document.getElementById('threads'),
+      keyEl=document.getElementById('key'), lockinfo=document.getElementById('lockinfo'),
+      balEl=document.getElementById('bal'), waitset=document.getElementById('waitset'),
+      knock=document.getElementById('knock'), stepEl=document.getElementById('step'),
+      next=document.getElementById('next'), back=document.getElementById('back'),
+      reset=document.getElementById('reset');
+const ALL=['C1','C2','P'];
+
+function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+// render one method fragment; highlight body[hl] (hl = absolute line index; line 0 = synchronized header)
+function renderMethod(el, body, hl){
+  el.innerHTML = body.map((l,i)=> i===hl ? `<span class="cur">${esc(l)}</span>` : esc(l)).join('\n');
+}
+
+function render(){
+  const st=STEPS[step];
+
+  // object acc
+  balEl.textContent=st.balance;
+  const held=st.owner!==null;
+  keyEl.textContent=held?'🔒':'🔑';
+  lockinfo.innerHTML=held?('ключалката е заета от <b>'+st.owner+'</b>'):'ключалката е свободна';
+  knock.classList.toggle('show', !!st.knock);
+
+  // WAITING set shown on the object
+  if(st.waiting.length){
+    waitset.innerHTML='изчакват известяване (WAITING): '+st.waiting.map(n=>`<span class="tag">${n}</span>`).join('');
+  } else { waitset.innerHTML=''; }
+
+  // threads
+  threadsEl.innerHTML='';
+  ALL.forEach(name=>{
+    const d=document.createElement('div'); d.className='thread';
+    let state, cls='';
+    if(st.done.includes(name)){ state='TERMINATED ✓'; }
+    else if(st.owner===name){ cls='running'; state='RUNNABLE (в секцията)'; }
+    else if(st.waiting.includes(name)){ cls='waiting'; state='WAITING'; }
+    else if(st.blocked.includes(name)){ cls='blocked'; state='BLOCKED (чака ключалката)'; }
+    else { state='READY'; }
+    if(cls) d.classList.add(cls);
+    const role = name==='P' ? 'внася 100 евро' : 'тегли 100 евро';
+    d.innerHTML=`<span class="name">${name} · ${role}</span><span class="state">${state}</span>`
+      +`<span class="holds">${st.owner===name?'🔑':''}</span>`;
+    threadsEl.appendChild(d);
+  });
+
+  // code (two fragments, both synchronized (acc) -> same monitor)
+  renderMethod(codePEl, CODE_P, st.lineP);
+  renderMethod(codeCEl, CODE_C, st.lineC);
+
+  // explain
+  explain.className=st.note.c;
+  explain.innerHTML=st.note.t;
+
+  stepEl.textContent=`стъпка ${step} / ${STEPS.length-1}`;
+  next.disabled=step>=STEPS.length-1; back.disabled=step<=0;
+  next.textContent=step>=STEPS.length-1?'Готово ✓':'Напред ▶';
+}
+next.onclick=()=>{ if(step<STEPS.length-1){step++;render();} };
+back.onclick=()=>{ if(step>0){step--;render();} };
+reset.onclick=()=>{ step=0;render(); };
+document.addEventListener('keydown',e=>{ if(e.key==='ArrowRight')next.onclick(); if(e.key==='ArrowLeft')back.onclick(); });
+render();
+</script>
+</body>
+</html>
